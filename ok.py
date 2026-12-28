@@ -1,16 +1,16 @@
 import os
-import io
 import logging
-import sqlite3
 import threading
 import asyncio
 
-from flask import Flask
-from PIL import Image
 import numpy as np
 import onnxruntime as ort
 
+from PIL import Image
+from io import BytesIO
+from flask import Flask
 from huggingface_hub import hf_hub_download
+
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -20,95 +20,75 @@ from telegram.ext import (
     filters
 )
 
-# ================= CONFIG =================
+
+# ==========================================
+# PIYUSH AI GUARD - CONFIGURATION
+# ==========================================
 
 BOT_TOKEN = "9123947030:AAHb3D4YvM0VTEvrQo6Ui5DuePN56k2mho0"
+
 OWNER_ID = 8905257741
 
-THRESHOLD = 0.97
+CONFIDENCE_LIMIT = 0.995
 
 MODEL_REPO = "OwenElliott/image-safety-classifier-xs"
-MODEL_FILE = "image-safety-classifier-xs.onnx"
+MODEL_FILE = "onnx/image-safety-classifier-xs.onnx"
 
-DB_FILE = "guard.db"
+LABELS = ["NSFL", "NSFW", "SFW"]
 
+# ==========================================
+# LOGGING
 # ==========================================
 
 logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    level=logging.INFO
 )
 
 logger = logging.getLogger(__name__)
 
-app = Flask(__name__)
+# ==========================================
+# FLASK WEB SERVER
+# ==========================================
 
-bot_application = None
+web = Flask(__name__)
+
+
+@web.route("/")
+def home():
+    return "PIYUSH AI GUARD IS RUNNING!"
+
+
+@web.route("/health")
+def health():
+    return {
+        "status": "online",
+        "bot": "PIYUSH AI GUARD"
+    }
+
+
+def start_web_server():
+    port = int(os.environ.get("PORT", 10000))
+
+    web.run(
+        host="0.0.0.0",
+        port=port,
+        use_reloader=False
+    )
+
+
+# ==========================================
+# AI MODEL
+# ==========================================
+
 model = None
 
-LABELS = ["NSFL", "NSFW", "SFW"]
 
+def load_ai_model():
 
-# ================= DATABASE =================
-
-def database():
-    conn = sqlite3.connect(DB_FILE)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS channels (
-            chat_id INTEGER PRIMARY KEY,
-            title TEXT
-        )
-    """)
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER,
-            category TEXT,
-            confidence REAL,
-            action TEXT
-        )
-    """)
-
-    conn.commit()
-    return conn
-
-
-def save_channel(chat_id, title):
-    conn = database()
-
-    conn.execute(
-        "INSERT OR REPLACE INTO channels VALUES (?, ?)",
-        (chat_id, title)
-    )
-
-    conn.commit()
-    conn.close()
-
-
-def save_log(chat_id, category, confidence, action):
-    conn = database()
-
-    conn.execute(
-        """
-        INSERT INTO logs
-        (chat_id, category, confidence, action)
-        VALUES (?, ?, ?, ?)
-        """,
-        (chat_id, category, confidence, action)
-    )
-
-    conn.commit()
-    conn.close()
-
-
-# ================= AI MODEL =================
-
-def load_model():
     global model
 
-    logger.info("Downloading lightweight AI model...")
+    logger.info("Downloading AI model...")
 
     model_path = hf_hub_download(
         repo_id=MODEL_REPO,
@@ -116,6 +96,7 @@ def load_model():
     )
 
     options = ort.SessionOptions()
+
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
 
@@ -125,144 +106,88 @@ def load_model():
         providers=["CPUExecutionProvider"]
     )
 
-    logger.info("AI Model Loaded Successfully")
+    logger.info("AI MODEL LOADED SUCCESSFULLY!")
 
+
+# ==========================================
+# IMAGE ANALYSIS
+# ==========================================
 
 def analyze_image(image_bytes):
 
+    global model
+
+    if model is None:
+        raise RuntimeError("AI model is not loaded.")
+
     image = Image.open(
-        io.BytesIO(image_bytes)
+        BytesIO(image_bytes)
     ).convert("RGB")
 
     image = image.resize(
         (224, 224),
-        Image.Resampling.BILINEAR
+        Image.BILINEAR
     )
 
-    pixels = np.asarray(
+    pixels = np.array(
         image,
         dtype=np.float32
-    ).transpose(2, 0, 1)[None, ...]
+    )
 
-    predictions = model.run(
+    pixels = pixels.transpose(
+        2, 0, 1
+    )[np.newaxis, ...]
+
+    input_name = model.get_inputs()[0].name
+
+    result = model.run(
         None,
-        {"image": pixels}
+        {input_name: pixels}
     )[0][0]
 
-    index = int(np.argmax(predictions))
+    index = int(np.argmax(result))
 
-    return (
-        LABELS[index],
-        float(predictions[index])
-    )
+    label = LABELS[index]
 
+    confidence = float(result[index])
 
-# ================= COMMANDS =================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    await update.message.reply_text(
-        "🛡️ PIYUSH AI GUARD\n\n"
-        "AI protection bot is running!\n\n"
-        "/status - Bot status\n"
-        "/channels - Protected channels\n"
-        "/stats - Moderation statistics\n"
-        "/myid - Your Telegram ID"
-    )
+    return label, confidence
 
 
-async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ==========================================
+# OWNER NOTIFICATION
+# ==========================================
 
-    await update.message.reply_text(
-        f"Your ID: {update.effective_user.id}"
-    )
+async def notify_owner(context, message):
 
+    try:
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    await update.message.reply_text(
-        "🟢 Bot: Online\n"
-        "🟢 AI: Loaded\n"
-        "🟢 Database: Connected\n"
-        "🟢 Web Server: Running"
-    )
-
-
-async def channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    conn = database()
-
-    rows = conn.execute(
-        "SELECT chat_id, title FROM channels"
-    ).fetchall()
-
-    conn.close()
-
-    if not rows:
-        await update.message.reply_text(
-            "No channels registered yet."
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=message
         )
-        return
 
-    message = "🛡️ PROTECTED CHANNELS\n\n"
+    except Exception as error:
 
-    for chat_id, title in rows:
-        message += f"• {title}\nID: {chat_id}\n\n"
-
-    await update.message.reply_text(message)
-
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    if update.effective_user.id != OWNER_ID:
-        return
-
-    conn = database()
-
-    total = conn.execute(
-        "SELECT COUNT(*) FROM logs"
-    ).fetchone()[0]
-
-    deleted = conn.execute(
-        "SELECT COUNT(*) FROM logs WHERE action='DELETED'"
-    ).fetchone()[0]
-
-    conn.close()
-
-    await update.message.reply_text(
-        f"📊 PIYUSH AI GUARD STATS\n\n"
-        f"Total detections: {total}\n"
-        f"Deleted images: {deleted}"
-    )
+        logger.error(
+            "Owner notification failed: %s",
+            error
+        )
 
 
-# ================= IMAGE MODERATION =================
+# ==========================================
+# CHANNEL IMAGE MODERATION
+# ==========================================
 
-async def moderate_image(
+async def moderate_photo(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
 
     message = update.channel_post
 
-    if not message or not message.photo:
+    if message is None:
         return
-
-    chat = message.chat
-
-    save_channel(
-        chat.id,
-        chat.title or "Unknown Channel"
-    )
 
     try:
 
@@ -274,153 +199,230 @@ async def moderate_image(
 
         image_bytes = await telegram_file.download_as_bytearray()
 
-        category, confidence = await asyncio.to_thread(
+        label, confidence = await asyncio.to_thread(
             analyze_image,
             bytes(image_bytes)
         )
 
         logger.info(
-            "AI Result: %s %.4f",
-            category,
+            "Channel: %s | Result: %s | Confidence: %.4f",
+            message.chat.title,
+            label,
             confidence
         )
 
-        if category == "SFW":
-            return
+        # Only high-confidence NSFW/NSFL detections
+        if (
+            label in ["NSFW", "NSFL"]
+            and confidence >= CONFIDENCE_LIMIT
+        ):
 
-        if confidence < THRESHOLD:
-            return
+            try:
 
-        action = "REVIEW"
+                await context.bot.delete_message(
+                    chat_id=message.chat_id,
+                    message_id=message.message_id
+                )
 
-        try:
+                logger.warning(
+                    "Suspicious image deleted from %s",
+                    message.chat.title
+                )
 
-            await context.bot.delete_message(
-                chat_id=chat.id,
-                message_id=message.message_id
-            )
+                await notify_owner(
+                    context,
+                    "🚨 PIYUSH AI GUARD ALERT\n\n"
+                    f"Channel: {message.chat.title}\n"
+                    f"Detection: {label}\n"
+                    f"Confidence: {confidence * 100:.2f}%\n\n"
+                    "A high-confidence suspicious image "
+                    "was automatically deleted."
+                )
 
-            action = "DELETED"
+            except Exception as error:
 
-        except Exception as error:
+                logger.error(
+                    "Message deletion failed: %s",
+                    error
+                )
 
-            logger.error(
-                "Delete failed: %s",
-                error
-            )
-
-        save_log(
-            chat.id,
-            category,
-            confidence,
-            action
-        )
-
-        alert = (
-            "🚨 PIYUSH AI GUARD ALERT\n\n"
-            f"Channel: {chat.title}\n"
-            f"Category: {category}\n"
-            f"Confidence: {confidence:.2%}\n"
-            f"Action: {action}\n"
-            f"Message ID: {message.message_id}\n\n"
-            "Image was not saved."
-        )
-
-        await context.bot.send_message(
-            chat_id=OWNER_ID,
-            text=alert
-        )
+                await notify_owner(
+                    context,
+                    "⚠️ PIYUSH AI GUARD WARNING\n\n"
+                    f"Channel: {message.chat.title}\n"
+                    f"Detection: {label}\n"
+                    f"Confidence: {confidence * 100:.2f}%\n\n"
+                    "Automatic deletion failed. "
+                    "Please check bot permissions."
+                )
 
     except Exception:
 
-        logger.exception(
-            "Image moderation failed"
-        )
+        logger.exception("Image moderation error")
 
 
-# ================= WEB SERVER =================
+# ==========================================
+# BOT COMMANDS
+# ==========================================
 
-@app.route("/")
-def home():
+async def start_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
-    return "PIYUSH AI GUARD IS RUNNING", 200
-
-
-@app.route("/health")
-def health():
-
-    return {
-        "status": "online",
-        "ai": model is not None
-    }, 200
-
-
-def start_web_server():
-
-    port = int(os.environ.get("PORT", 10000))
-
-    app.run(
-        host="0.0.0.0",
-        port=port,
-        use_reloader=False
+    await update.message.reply_text(
+        "👑 WELCOME TO PIYUSH AI GUARD\n\n"
+        "Your AI channel security bot is online.\n\n"
+        "Commands:\n"
+        "/myid - Get your Telegram ID\n"
+        "/status - Check bot status\n"
+        "/channels - Show detected channels"
     )
 
 
-# ================= MAIN =================
+async def myid_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    await update.message.reply_text(
+        f"Your Telegram ID:\n{update.effective_user.id}"
+    )
+
+
+async def status_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if update.effective_user.id != OWNER_ID:
+        return
+
+    await update.message.reply_text(
+        "🛡 PIYUSH AI GUARD STATUS\n\n"
+        "Bot: ONLINE\n"
+        f"AI Model: {'LOADED' if model else 'NOT LOADED'}\n"
+        "Engine: ONNX Runtime\n"
+        "Mode: Photo Moderation\n"
+        f"Confidence Limit: {CONFIDENCE_LIMIT * 100}%"
+    )
+
+
+async def channels_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    if update.effective_user.id != OWNER_ID:
+        return
+
+    channels = context.application.bot_data.get(
+        "channels", {}
+    )
+
+    if not channels:
+
+        await update.message.reply_text(
+            "No channel posts detected yet."
+        )
+
+        return
+
+    text = "📢 DETECTED CHANNELS\n\n"
+
+    for chat_id, title in channels.items():
+
+        text += f"• {title}\nID: {chat_id}\n\n"
+
+    await update.message.reply_text(text)
+
+
+# ==========================================
+# TRACK CHANNELS
+# ==========================================
+
+async def track_channel(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+
+    message = update.channel_post
+
+    if message is None:
+        return
+
+    channels = context.application.bot_data.setdefault(
+        "channels", {}
+    )
+
+    channels[message.chat_id] = (
+        message.chat.title or "Unknown Channel"
+    )
+
+
+# ==========================================
+# MAIN APPLICATION
+# ==========================================
 
 def main():
 
-    global bot_application
+    logger.info("Starting PIYUSH AI GUARD...")
 
-    if BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
-        raise RuntimeError("Please configure your new bot token.")
-
-    database()
-
-    load_model()
-
-    bot_application = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .build()
-    )
-
-    bot_application.add_handler(
-        CommandHandler("start", start)
-    )
-
-    bot_application.add_handler(
-        CommandHandler("myid", myid)
-    )
-
-    bot_application.add_handler(
-        CommandHandler("status", status)
-    )
-
-    bot_application.add_handler(
-        CommandHandler("channels", channels)
-    )
-
-    bot_application.add_handler(
-        CommandHandler("stats", stats)
-    )
-
-    bot_application.add_handler(
-        MessageHandler(
-            filters.ChatType.CHANNEL & filters.PHOTO,
-            moderate_image
-        )
-    )
-
+    # Start Flask server
     threading.Thread(
         target=start_web_server,
         daemon=True
     ).start()
 
-    logger.info("PIYUSH AI GUARD STARTED!")
+    # Load AI model
+    load_ai_model()
 
-    bot_application.run_polling(
-        drop_pending_updates=False
+    # Create Telegram application
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .build()
+    )
+
+    # Commands
+    application.add_handler(
+        CommandHandler("start", start_command)
+    )
+
+    application.add_handler(
+        CommandHandler("myid", myid_command)
+    )
+
+    application.add_handler(
+        CommandHandler("status", status_command)
+    )
+
+    application.add_handler(
+        CommandHandler("channels", channels_command)
+    )
+
+    # Track channel posts
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.CHANNEL,
+            track_channel
+        ),
+        group=0
+    )
+
+    # Moderate channel photos
+    application.add_handler(
+        MessageHandler(
+            filters.ChatType.CHANNEL & filters.PHOTO,
+            moderate_photo
+        ),
+        group=1
+    )
+
+    logger.info("Telegram bot starting...")
+
+    application.run_polling(
+        allowed_updates=Update.ALL_TYPES
     )
 
 
