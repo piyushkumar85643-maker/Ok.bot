@@ -1,10 +1,16 @@
 import os
 import io
-import sqlite3
-import asyncio
 import logging
-from datetime import datetime
+import sqlite3
+import threading
+import asyncio
 
+from flask import Flask
+from PIL import Image
+import numpy as np
+import onnxruntime as ort
+
+from huggingface_hub import hf_hub_download
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -14,320 +20,186 @@ from telegram.ext import (
     filters
 )
 
-from openmoderate import Moderator
-
-
-# ==========================================
-# CONFIGURATION
-# ==========================================
+# ================= CONFIG =================
 
 BOT_TOKEN = "9123947030:AAHb3D4YvM0VTEvrQo6Ui5DuePN56k2mho0"
-
 OWNER_ID = 8905257741
 
-# Auto delete threshold
-CONFIDENCE_LIMIT = 0.93
+THRESHOLD = 0.97
 
-DB_NAME = "guard_database.db"
+MODEL_REPO = "OwenElliott/image-safety-classifier-xs"
+MODEL_FILE = "image-safety-classifier-xs.onnx"
 
+DB_FILE = "guard.db"
 
-# ==========================================
-# LOGGING
 # ==========================================
 
 logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
 logger = logging.getLogger(__name__)
 
+app = Flask(__name__)
 
-# ==========================================
-# DATABASE
-# ==========================================
+bot_application = None
+model = None
 
-def init_database():
+LABELS = ["NSFL", "NSFW", "SFW"]
 
-    conn = sqlite3.connect(DB_NAME)
 
-    cursor = conn.cursor()
+# ================= DATABASE =================
 
-    cursor.execute("""
+def database():
+    conn = sqlite3.connect(DB_FILE)
+
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS channels (
             chat_id INTEGER PRIMARY KEY,
-            title TEXT,
-            username TEXT,
-            added_at TEXT
+            title TEXT
         )
     """)
 
-    cursor.execute("""
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id INTEGER,
             category TEXT,
             confidence REAL,
-            message_id INTEGER,
-            action TEXT,
-            created_at TEXT
+            action TEXT
         )
     """)
 
     conn.commit()
-    conn.close()
+    return conn
 
 
-def register_channel(chat):
+def save_channel(chat_id, title):
+    conn = database()
 
-    conn = sqlite3.connect(DB_NAME)
-
-    conn.execute("""
-        INSERT OR REPLACE INTO channels
-        (chat_id, title, username, added_at)
-        VALUES (?, ?, ?, ?)
-    """, (
-        chat.id,
-        chat.title or "Unknown",
-        chat.username,
-        datetime.now().isoformat()
-    ))
+    conn.execute(
+        "INSERT OR REPLACE INTO channels VALUES (?, ?)",
+        (chat_id, title)
+    )
 
     conn.commit()
     conn.close()
 
 
-def save_log(chat_id, category, confidence, message_id, action):
+def save_log(chat_id, category, confidence, action):
+    conn = database()
 
-    conn = sqlite3.connect(DB_NAME)
-
-    conn.execute("""
+    conn.execute(
+        """
         INSERT INTO logs
-        (chat_id, category, confidence, message_id, action, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """, (
-        chat_id,
-        category,
-        confidence,
-        message_id,
-        action,
-        datetime.now().isoformat()
-    ))
+        (chat_id, category, confidence, action)
+        VALUES (?, ?, ?, ?)
+        """,
+        (chat_id, category, confidence, action)
+    )
 
     conn.commit()
     conn.close()
 
 
-# ==========================================
-# AI ENGINE
-# ==========================================
+# ================= AI MODEL =================
 
-moderator = None
+def load_model():
+    global model
 
+    logger.info("Downloading lightweight AI model...")
 
-def get_ai():
+    model_path = hf_hub_download(
+        repo_id=MODEL_REPO,
+        filename=MODEL_FILE
+    )
 
-    global moderator
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
 
-    if moderator is None:
+    model = ort.InferenceSession(
+        model_path,
+        sess_options=options,
+        providers=["CPUExecutionProvider"]
+    )
 
-        logger.info("Loading AI Model...")
-
-        moderator = Moderator()
-
-        logger.info("AI Model Loaded Successfully")
-
-    return moderator
-
-
-def analyze_image(image_data):
-
-    ai = get_ai()
-
-    result = ai.analyze(image_data)
-
-    violations = []
-
-    for item in result.violations:
-
-        category = item.name.lower()
-        confidence = float(item.confidence)
-
-        # Only selected categories
-        if category in ("drugs", "weapons"):
-
-            violations.append({
-                "category": category,
-                "confidence": confidence
-            })
-
-    return violations
+    logger.info("AI Model Loaded Successfully")
 
 
-# ==========================================
-# OWNER NOTIFICATION
-# ==========================================
+def analyze_image(image_bytes):
 
-async def send_alert(context, text):
+    image = Image.open(
+        io.BytesIO(image_bytes)
+    ).convert("RGB")
 
-    try:
+    image = image.resize(
+        (224, 224),
+        Image.Resampling.BILINEAR
+    )
 
-        await context.bot.send_message(
-            chat_id=OWNER_ID,
-            text=text
-        )
+    pixels = np.asarray(
+        image,
+        dtype=np.float32
+    ).transpose(2, 0, 1)[None, ...]
 
-    except Exception as error:
+    predictions = model.run(
+        None,
+        {"image": pixels}
+    )[0][0]
 
-        logger.error(f"Alert Error: {error}")
+    index = int(np.argmax(predictions))
 
-
-# ==========================================
-# PHOTO MODERATION
-# ==========================================
-
-async def scan_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    message = update.effective_message
-
-    if not message:
-        return
-
-    chat = message.chat
-
-    # Only channel posts
-    if chat.type != "channel":
-        return
-
-    register_channel(chat)
-
-    if not message.photo:
-        return
-
-    try:
-
-        # Get highest resolution photo
-        photo = message.photo[-1]
-
-        telegram_file = await context.bot.get_file(photo.file_id)
-
-        image_data = await telegram_file.download_as_bytearray()
-
-        # Run AI without blocking Telegram event loop
-        violations = await asyncio.to_thread(
-            analyze_image,
-            bytes(image_data)
-        )
-
-        for violation in violations:
-
-            category = violation["category"]
-            confidence = violation["confidence"]
-
-            logger.info(
-                f"Detected {category}: {confidence}"
-            )
-
-            # High confidence only
-            if confidence < CONFIDENCE_LIMIT:
-                continue
-
-            try:
-
-                await context.bot.delete_message(
-                    chat_id=chat.id,
-                    message_id=message.message_id
-                )
-
-                save_log(
-                    chat.id,
-                    category,
-                    confidence,
-                    message.message_id,
-                    "DELETED"
-                )
-
-                await send_alert(
-                    context,
-                    "🚨 AI SECURITY ALERT\n\n"
-                    f"Channel: {chat.title}\n"
-                    f"Channel ID: {chat.id}\n"
-                    f"Category: {category.upper()}\n"
-                    f"Confidence: {confidence:.2%}\n"
-                    f"Message ID: {message.message_id}\n\n"
-                    "Action: Photo Deleted"
-                )
-
-                return
-
-            except Exception as error:
-
-                save_log(
-                    chat.id,
-                    category,
-                    confidence,
-                    message.message_id,
-                    "DELETE_FAILED"
-                )
-
-                await send_alert(
-                    context,
-                    "⚠️ SECURITY WARNING\n\n"
-                    f"Channel: {chat.title}\n"
-                    f"Category: {category}\n"
-                    f"Error: {error}"
-                )
-
-    except Exception as error:
-
-        logger.exception("Photo scanning failed")
-
-        await send_alert(
-            context,
-            f"⚠️ AI SCANNER ERROR\n\n{error}"
-        )
+    return (
+        LABELS[index],
+        float(predictions[index])
+    )
 
 
-# ==========================================
-# START COMMAND
-# ==========================================
+# ================= COMMANDS =================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
-    user = update.effective_user
+    if update.effective_user.id != OWNER_ID:
+        return
 
-    if user.id == OWNER_ID:
-
-        await update.message.reply_text(
-            "🛡️ PIYUSH AI GUARD\n\n"
-            "AI Security System is Online!\n\n"
-            "Available Commands:\n\n"
-            "/channels - Registered Channels\n"
-            "/stats - Security Statistics\n"
-            "/status - Bot Status\n"
-            "/myid - Your Telegram ID\n\n"
-            "Add this bot as Channel Admin with "
-            "Delete Messages permission."
-        )
-
-    else:
-
-        await update.message.reply_text(
-            "🛡️ PIYUSH AI GUARD\n\n"
-            "Channel Security System is Active."
-        )
+    await update.message.reply_text(
+        "🛡️ PIYUSH AI GUARD\n\n"
+        "AI protection bot is running!\n\n"
+        "/status - Bot status\n"
+        "/channels - Protected channels\n"
+        "/stats - Moderation statistics\n"
+        "/myid - Your Telegram ID"
+    )
 
 
-# ==========================================
-# CHANNEL LIST
-# ==========================================
+async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    await update.message.reply_text(
+        f"Your ID: {update.effective_user.id}"
+    )
+
+
+async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+    if update.effective_user.id != OWNER_ID:
+        return
+
+    await update.message.reply_text(
+        "🟢 Bot: Online\n"
+        "🟢 AI: Loaded\n"
+        "🟢 Database: Connected\n"
+        "🟢 Web Server: Running"
+    )
+
 
 async def channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.effective_user.id != OWNER_ID:
         return
 
-    conn = sqlite3.connect(DB_NAME)
+    conn = database()
 
     rows = conn.execute(
         "SELECT chat_id, title FROM channels"
@@ -336,160 +208,219 @@ async def channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     conn.close()
 
     if not rows:
-
         await update.message.reply_text(
             "No channels registered yet."
         )
-
         return
 
-    text = "🛡️ REGISTERED CHANNELS\n\n"
+    message = "🛡️ PROTECTED CHANNELS\n\n"
 
-    for index, row in enumerate(rows, 1):
+    for chat_id, title in rows:
+        message += f"• {title}\nID: {chat_id}\n\n"
 
-        text += (
-            f"{index}. {row[1]}\n"
-            f"ID: {row[0]}\n\n"
-        )
+    await update.message.reply_text(message)
 
-    await update.message.reply_text(text)
-
-
-# ==========================================
-# STATISTICS
-# ==========================================
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if update.effective_user.id != OWNER_ID:
         return
 
-    conn = sqlite3.connect(DB_NAME)
+    conn = database()
 
-    channel_count = conn.execute(
-        "SELECT COUNT(*) FROM channels"
+    total = conn.execute(
+        "SELECT COUNT(*) FROM logs"
     ).fetchone()[0]
 
-    deleted_count = conn.execute(
+    deleted = conn.execute(
         "SELECT COUNT(*) FROM logs WHERE action='DELETED'"
-    ).fetchone()[0]
-
-    failed_count = conn.execute(
-        "SELECT COUNT(*) FROM logs WHERE action='DELETE_FAILED'"
     ).fetchone()[0]
 
     conn.close()
 
     await update.message.reply_text(
-        "📊 SECURITY STATISTICS\n\n"
-        f"Protected Channels: {channel_count}\n"
-        f"Deleted Photos: {deleted_count}\n"
-        f"Failed Deletions: {failed_count}\n"
+        f"📊 PIYUSH AI GUARD STATS\n\n"
+        f"Total detections: {total}\n"
+        f"Deleted images: {deleted}"
     )
 
 
-# ==========================================
-# BOT STATUS
-# ==========================================
+# ================= IMAGE MODERATION =================
 
-async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def moderate_image(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
 
-    if update.effective_user.id != OWNER_ID:
+    message = update.channel_post
+
+    if not message or not message.photo:
         return
 
-    await update.message.reply_text(
-        "🟢 PIYUSH AI GUARD\n\n"
-        "Telegram Bot: Online\n"
-        "AI Engine: Loaded on first scan\n"
-        "Database: Active\n"
-        "Photo Scanner: Enabled\n"
-        "Drug Detection: Enabled\n"
-        "Weapon Detection: Enabled\n"
+    chat = message.chat
+
+    save_channel(
+        chat.id,
+        chat.title or "Unknown Channel"
+    )
+
+    try:
+
+        photo = message.photo[-1]
+
+        telegram_file = await context.bot.get_file(
+            photo.file_id
+        )
+
+        image_bytes = await telegram_file.download_as_bytearray()
+
+        category, confidence = await asyncio.to_thread(
+            analyze_image,
+            bytes(image_bytes)
+        )
+
+        logger.info(
+            "AI Result: %s %.4f",
+            category,
+            confidence
+        )
+
+        if category == "SFW":
+            return
+
+        if confidence < THRESHOLD:
+            return
+
+        action = "REVIEW"
+
+        try:
+
+            await context.bot.delete_message(
+                chat_id=chat.id,
+                message_id=message.message_id
+            )
+
+            action = "DELETED"
+
+        except Exception as error:
+
+            logger.error(
+                "Delete failed: %s",
+                error
+            )
+
+        save_log(
+            chat.id,
+            category,
+            confidence,
+            action
+        )
+
+        alert = (
+            "🚨 PIYUSH AI GUARD ALERT\n\n"
+            f"Channel: {chat.title}\n"
+            f"Category: {category}\n"
+            f"Confidence: {confidence:.2%}\n"
+            f"Action: {action}\n"
+            f"Message ID: {message.message_id}\n\n"
+            "Image was not saved."
+        )
+
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=alert
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Image moderation failed"
+        )
+
+
+# ================= WEB SERVER =================
+
+@app.route("/")
+def home():
+
+    return "PIYUSH AI GUARD IS RUNNING", 200
+
+
+@app.route("/health")
+def health():
+
+    return {
+        "status": "online",
+        "ai": model is not None
+    }, 200
+
+
+def start_web_server():
+
+    port = int(os.environ.get("PORT", 10000))
+
+    app.run(
+        host="0.0.0.0",
+        port=port,
+        use_reloader=False
     )
 
 
-# ==========================================
-# MY TELEGRAM ID
-# ==========================================
-
-async def myid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
-    await update.message.reply_text(
-        f"Your Telegram ID: {update.effective_user.id}"
-    )
-
-
-# ==========================================
-# ERROR HANDLER
-# ==========================================
-
-async def error_handler(update, context):
-
-    logger.error(
-        "Telegram Error",
-        exc_info=context.error
-    )
-
-
-# ==========================================
-# MAIN
-# ==========================================
+# ================= MAIN =================
 
 def main():
 
-    if BOT_TOKEN == "PASTE_YOUR_BOT_TOKEN_HERE":
+    global bot_application
 
-        print("Please add your Telegram Bot Token!")
+    if BOT_TOKEN == "PASTE_NEW_BOT_TOKEN_HERE":
+        raise RuntimeError("Please configure your new bot token.")
 
-        return
+    database()
 
-    init_database()
+    load_model()
 
-    application = (
+    bot_application = (
         Application.builder()
         .token(BOT_TOKEN)
-        .concurrent_updates(1)
         .build()
     )
 
-    application.add_handler(
+    bot_application.add_handler(
         CommandHandler("start", start)
     )
 
-    application.add_handler(
-        CommandHandler("channels", channels)
-    )
-
-    application.add_handler(
-        CommandHandler("stats", stats)
-    )
-
-    application.add_handler(
-        CommandHandler("status", status)
-    )
-
-    application.add_handler(
+    bot_application.add_handler(
         CommandHandler("myid", myid)
     )
 
-    # Channel photo scanner
-    application.add_handler(
+    bot_application.add_handler(
+        CommandHandler("status", status)
+    )
+
+    bot_application.add_handler(
+        CommandHandler("channels", channels)
+    )
+
+    bot_application.add_handler(
+        CommandHandler("stats", stats)
+    )
+
+    bot_application.add_handler(
         MessageHandler(
             filters.ChatType.CHANNEL & filters.PHOTO,
-            scan_photo
+            moderate_image
         )
     )
 
-    application.add_error_handler(error_handler)
+    threading.Thread(
+        target=start_web_server,
+        daemon=True
+    ).start()
 
-    print("PIYUSH AI GUARD STARTED!")
+    logger.info("PIYUSH AI GUARD STARTED!")
 
-    application.run_polling(
-        allowed_updates=[
-            "message",
-            "channel_post",
-            "edited_channel_post"
-        ]
+    bot_application.run_polling(
+        drop_pending_updates=False
     )
 
 
